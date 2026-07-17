@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Automation Dashboard</title>
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="icon" type="image/png" href="/assets/favicon.png" />
+
+</head>
+
+<body>
+  <div class="app-shell">
+    <header>
+      <h1>Automation Dashboard</h1>
+      <p>Paste a Git repo URL to detect the test framework, inspect test coverage, and run sandboxed QA suites.</p>
+    </header>
+    <!-- <header class="app-header">
+      <div class="header-content">
+        <link rel="icon" type="image/png" href="/assets/favicon.png">
+
+        <img src="/assets/logo.png" alt="QA Automation Logo" class="app-logo" />
+        <div class="header-text">
+          <h1>QA Automation Dashboard</h1>
+          <p>Paste a Git repo URL to detect the test framework, inspect test coverage, and run sandboxed QA suites.</p>
+        </div>
+      </div>
+    </header> -->
+
+    <main>
+      <!-- Repository Scanner -->
+      <section class="panel" aria-labelledby="repo-input-title">
+        <h2 id="repo-input-title">Repository Scanner</h2>
+        <form id="scanForm">
+          <label for="repoUrl">Repository URL</label>
+          <input id="repoUrl" type="url" placeholder="https://github.com/owner/repo.git" required />
+          <div class="scan-form-actions">
+            <button type="submit" class="primary">Scan Repository</button>
+            <button id="rerunLastSuccessButton" class="secondary" type="button" disabled>Run Last Success</button>
+            <button id="rerunLastFailedButton" class="secondary" type="button" disabled>Run Last Failed</button>
+          </div>
+        </form>
+        <div id="scanStatus" class="status"></div>
+        <aside id="scanPreview" class="scan-preview" aria-live="polite">
+          <p class="scan-preview-label">Repository Overview</p>
+          <div class="scan-preview-row">
+            <span class="scan-preview-key">Repo name</span>
+            <span class="value" id="repoName"></span>
+          </div>
+          <div class="scan-preview-row">
+            <span class="scan-preview-key">CI provider</span>
+            <select id="ciProvider">
+              <option value="local">Run locally</option>
+              <option value="github">GitHub Actions</option>
+              <option value="jenkins">Jenkins</option>
+              <option value="gitlab">GitLab CI</option>
+            </select>
+            <p id="ciProviderHint" class="ci-hint">Choose Local to execute inside the sandbox, or GitHub/Jenkins/GitLab
+              to trigger remote CI.</p>
+          </div>
+          <div class="scan-preview-row">
+            <span class="scan-preview-key">Workflow file</span>
+            <select id="workflowSelect"></select>
+            <p id="workflowSupport" class="ci-hint hidden"></p>
+          </div>
+        </aside>
+      </section>
+
+      <!-- Repo Meta -->
+      <section id="repoMeta" class="panel hidden" aria-live="polite">
+        <div id="ciConfig" class="ci-config hidden">
+          <!-- GitHub Config -->
+          <div id="githubConfig" class="ci-provider-config hidden">
+            <div class="credential-grid">
+              <div class="field-row">
+                <label for="githubToken">GitHub PAT</label>
+                <input id="githubToken" type="password" placeholder="Paste GitHub PAT with workflow access" />
+                <p class="ci-hint">Use a personal access token with workflow scope.</p>
+              </div>
+              <div class="field-row">
+                <label for="githubUsername">GitHub username</label>
+                <input id="githubUsername" type="text" placeholder="Reference only" />
+              </div>
+            </div>
+            <div class="credential-grid">
+              <div class="field-row">
+                <label for="githubPassword">GitHub password</label>
+                <input id="githubPassword" type="password" placeholder="Reference only" />
+              </div>
+              <div class="field-row">
+                <label for="githubOtp">GitHub 2FA code</label>
+                <input id="githubOtp" type="text" placeholder="Optional OTP code" />
+              </div>
+            </div>
+            <div class="field-row">
+              <button id="generatePatButton" class="secondary" type="button">PAT guidance</button>
+              <span id="githubTokenStatus" class="ci-hint"></span>
+            </div>
+          </div>
+
+          <!-- Jenkins Config -->
+          <div id="jenkinsConfig" class="ci-provider-config hidden">
+            <div class="field-row"><label for="jenkinsUrl">Jenkins URL</label><input id="jenkinsUrl" type="url"
+                placeholder="https://jenkins.example.com" /></div>
+            <div class="field-row"><label for="jenkinsJobName">Job name</label><input id="jenkinsJobName" type="text"
+                placeholder="my-repo-build" /></div>
+            <div class="field-row"><label for="jenkinsUser">Jenkins user</label><input id="jenkinsUser" type="text"
+                placeholder="Username" /></div>
+            <div class="field-row"><label for="jenkinsToken">Token/password</label><input id="jenkinsToken"
+                type="password" placeholder="API token or password" /></div>
+          </div>
+
+          <!-- GitLab Config -->
+          <div id="gitlabConfig" class="ci-provider-config hidden">
+            <div class="field-row"><label for="gitlabUrl">GitLab URL</label><input id="gitlabUrl" type="url"
+                placeholder="https://gitlab.com" /></div>
+            <div class="field-row"><label for="gitlabProjectId">Project ID</label><input id="gitlabProjectId"
+                type="text" placeholder="Numeric ID or owner/repo" /></div>
+            <div class="field-row"><label for="gitlabRef">Branch/ref</label><input id="gitlabRef" type="text"
+                placeholder="main" /></div>
+            <div class="field-row"><label for="gitlabToken">Private token</label><input id="gitlabToken" type="password"
+                placeholder="Token with api scope" /></div>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="runTestsButton" class="secondary">Run Tests</button>
+          <button id="runWorkflowButton" class="primary">Run Workflow</button>
+          <div class="dropdown">
+            <button id="reportMenuButton" class="secondary dropdown-toggle" type="button">Reports ▾</button>
+            <div id="reportMenu" class="dropdown-menu hidden">
+              <button class="dropdown-item" type="button" id="downloadCsv">Download CSV</button>
+              <button class="dropdown-item" type="button" id="downloadExcel">Download Excel</button>
+              <button class="dropdown-item" type="button" id="downloadHtml">Download HTML</button>
+              <button class="dropdown-item" type="button" id="downloadPdf">Download PDF</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Repo Structure -->
+      <div class="split-grid">
+        <section id="structureSection" class="panel hidden">
+          <div class="section-header">
+            <h2>Repository Structure</h2>
+            <p class="section-subtitle">Explore folders, test files, and configs detected in the scan.</p>
+          </div>
+          <div class="repo-structure-container">
+            <div class="repo-summary">
+              <div class="repo-stats">
+                <span class="stat-item"><strong id="totalFilesCount">0</strong> Files</span>
+                <span class="stat-item"><strong id="totalFoldersCount">0</strong> Folders</span>
+                <span class="stat-item"><strong id="testFilesCount">0</strong> Test Files</span>
+              </div>
+              <button id="expandAllButton" class="secondary small">Expand All</button>
+              <button id="collapseAllButton" class="secondary small">Collapse All</button>
+            </div>
+            <div id="repoStructure" class="tree enhanced-tree"></div>
+          </div>
+        </section>
+
+        <!-- QA Summary -->
+        <section id="summarySection" class="panel hidden">
+          <h2>AI-Powered QA Summary</h2>
+          <div class="summary-card"><strong>Summary:</strong>
+            <p id="summaryText"></p>
+          </div>
+          <div class="summary-card"><strong>Features tested:</strong>
+            <p id="featuresText"></p>
+          </div>
+          <div class="summary-card"><strong>Missing coverage:</strong>
+            <p id="missingText"></p>
+          </div>
+          <div class="summary-card"><strong>Actionable insights:</strong>
+            <p id="insightsText"></p>
+          </div>
+        </section>
+      </div>
+
+      <!-- Recent Runs -->
+      <section id="recentRunsSection" class="panel hidden">
+        <h2>Recent Test Runs</h2>
+        <table class="run-history-table">
+          <thead>
+            <tr>
+              <th>Run #</th>
+              <th>Date</th>
+              <th>Tests</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="runHistoryBody"></tbody>
+        </table>
+        <p id="runHistoryEmpty" class="ci-hint">No test runs recorded yet for this repository.</p>
+      </section>
+
+      <section id="reportSection" class="panel hidden">
+        <h2>Test Execution Results</h2>
+        <div id="runStatus" class="status"></div>
+        <details>
+          <summary>Test Output</summary>
+          <pre id="testOutput"></pre>
+        </details>
+        <div id="reportLinks"></div>
+      </section>
+
+      <section id="buildSection" class="panel hidden">
+        <h2>Workflow Build Execution</h2>
+        <div class="build-controls">
+          <label for="logSearchInput">Search logs</label>
+          <input id="logSearchInput" type="search" placeholder="Search build output..." />
+        </div>
+        <div id="buildStatus" class="status"></div>
+        <p id="pipelineWebLink" class="ci-hint hidden"></p>
+        <details open>
+          <summary>Live Build Log</summary>
+          <div id="buildLog" class="build-log"></div>
+        </details>
+        <div id="artifactLinks"></div>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+
+</html>

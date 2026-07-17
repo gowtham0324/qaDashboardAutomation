@@ -1,0 +1,9 @@
+node_modules/
+repos/
+data/
+.env
+coverage/
+dist/
+build/
+.DS_Store
+.vscode/

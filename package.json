@@ -1,0 +1,19 @@
+{
+  "name": "qa-automation-dashboard",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Web-based QA automation tool for cloning repos, detecting test frameworks, and running sandboxed tests.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.18.2",
+    "js-yaml": "^4.1.0",
+    "pdfkit": "^0.13.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
