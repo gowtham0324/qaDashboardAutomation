@@ -37,6 +37,7 @@
           <input id="repoUrl" type="url" placeholder="https://github.com/owner/repo.git" required />
           <label for="repoAccessToken">Optional repo token</label>
           <input id="repoAccessToken" type="password" placeholder="For private GitLab/GitHub repos only" />
+          <p class="ci-hint">For private repos, use a read token here. GitLab tokens should include api or read_api scope.</p>
           <div class="scan-form-actions">
             <button type="submit" class="primary">Scan Repository</button>
             <button id="rerunLastSuccessButton" class="secondary" type="button" disabled>Run Last Success</button>
@@ -123,6 +124,7 @@
                 placeholder="main" /></div>
             <div class="field-row"><label for="gitlabToken">Private token</label><input id="gitlabToken" type="password"
                 placeholder="Token with api scope" /></div>
+            <p class="ci-hint">Use a GitLab personal access token with api or read_api scope for private repositories.</p>
           </div>
         </div>
 
