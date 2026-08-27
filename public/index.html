@@ -35,6 +35,8 @@
         <form id="scanForm">
           <label for="repoUrl">Repository URL</label>
           <input id="repoUrl" type="url" placeholder="https://github.com/owner/repo.git" required />
+          <label for="repoAccessToken">Optional repo token</label>
+          <input id="repoAccessToken" type="password" placeholder="For private GitLab/GitHub repos only" />
           <div class="scan-form-actions">
             <button type="submit" class="primary">Scan Repository</button>
             <button id="rerunLastSuccessButton" class="secondary" type="button" disabled>Run Last Success</button>
@@ -218,8 +220,67 @@
           <div id="buildLog" class="build-log"></div>
         </details>
         <div id="artifactLinks"></div>
+
+        <div class="ai-summary-actions">
+          <button id="aiSummaryButton" class="secondary" type="button" disabled>🤖 AI Root Cause Analysis</button>
+          <span id="aiSummaryHint" class="ci-hint"></span>
+        </div>
+        <div id="aiSummaryPanel" class="ai-summary-panel hidden">
+          <div class="summary-card"><strong>Summary</strong>
+            <p id="aiSummaryText"></p>
+          </div>
+          <div class="summary-card"><strong>Root cause</strong>
+            <p id="aiRootCauseText"></p>
+          </div>
+          <div class="summary-card"><strong>Suggested fix</strong>
+            <p id="aiSuggestedFixText"></p>
+          </div>
+          <div class="summary-card"><strong>Classification</strong>
+            <p id="aiClassificationText"></p>
+          </div>
+        </div>
+
+        <div class="ai-summary-actions">
+          <button id="agentFixButton" class="secondary" type="button" disabled>🧑‍💻 Agentic Auto-Fix</button>
+          <span id="agentFixHint" class="ci-hint"></span>
+        </div>
+        <div id="agentTracePanel" class="agent-trace-panel hidden">
+          <h3>Agent Investigation</h3>
+          <ul id="agentTraceList" class="agent-trace-list"></ul>
+        </div>
+        <div id="agentFixPanel" class="agent-fix-panel hidden">
+          <div class="summary-card">
+            <strong>Proposed fix</strong>
+            <p id="agentFixFile" class="agent-fix-file"></p>
+            <p id="agentFixExplanation"></p>
+            <pre id="agentFixContent" class="agent-fix-content"></pre>
+            <div class="actions">
+              <button id="agentApplyFixButton" class="primary" type="button">Apply Fix to Sandbox Repo</button>
+              <span id="agentApplyStatus" class="ci-hint"></span>
+            </div>
+          </div>
+        </div>
       </section>
     </main>
+
+    <!-- ClassMate: AI Chat Assistant -->
+    <div id="chatWidget" class="chat-widget">
+      <button id="chatToggleButton" class="chat-toggle-button" type="button" aria-label="Open ClassMate">💬</button>
+      <div id="chatPanel" class="chat-panel hidden">
+        <div class="chat-panel-header">
+          <strong>🤖 ClassMate</strong>
+          <span id="chatStatusDot" class="chat-status-dot" title="Checking AI status..."></span>
+          <span id="chatStatusLabel" class="chat-status-label">Checking...</span>
+          <button id="chatCloseButton" class="chat-close-button" type="button" aria-label="Close assistant">✕</button>
+        </div>
+        <div id="chatMessages" class="chat-messages" aria-live="polite"></div>
+        <p id="chatHint" class="ci-hint chat-hint"></p>
+        <form id="chatForm" class="chat-form">
+          <input id="chatInput" type="text" placeholder="Ask ClassMate about pipeline flow, repo access, or this repo..." autocomplete="off" />
+          <button id="chatSendButton" class="primary" type="submit">Send</button>
+        </form>
+      </div>
+    </div>
   </div>
 
   <script src="app.js"></script>

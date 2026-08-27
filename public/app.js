@@ -1,5 +1,6 @@
 const scanForm = document.getElementById('scanForm');
 const repoUrlInput = document.getElementById('repoUrl');
+const repoAccessToken = document.getElementById('repoAccessToken');
 const scanStatus = document.getElementById('scanStatus');
 const repoMeta = document.getElementById('repoMeta');
 const structureSection = document.getElementById('structureSection');
@@ -48,8 +49,38 @@ const summaryText = document.getElementById('summaryText');
 const recentRunsSection = document.getElementById('recentRunsSection');
 const runHistoryBody = document.getElementById('runHistoryBody');
 const runHistoryEmpty = document.getElementById('runHistoryEmpty');
+const aiSummaryButton = document.getElementById('aiSummaryButton');
+const aiSummaryHint = document.getElementById('aiSummaryHint');
+const aiSummaryPanel = document.getElementById('aiSummaryPanel');
+const aiSummaryText = document.getElementById('aiSummaryText');
+const aiRootCauseText = document.getElementById('aiRootCauseText');
+const aiSuggestedFixText = document.getElementById('aiSuggestedFixText');
+const aiClassificationText = document.getElementById('aiClassificationText');
+const agentFixButton = document.getElementById('agentFixButton');
+const agentFixHint = document.getElementById('agentFixHint');
+const agentTracePanel = document.getElementById('agentTracePanel');
+const agentTraceList = document.getElementById('agentTraceList');
+const agentFixPanel = document.getElementById('agentFixPanel');
+const agentFixFile = document.getElementById('agentFixFile');
+const agentFixExplanation = document.getElementById('agentFixExplanation');
+const agentFixContent = document.getElementById('agentFixContent');
+const agentApplyFixButton = document.getElementById('agentApplyFixButton');
+const agentApplyStatus = document.getElementById('agentApplyStatus');
+const chatWidget = document.getElementById('chatWidget');
+const chatToggleButton = document.getElementById('chatToggleButton');
+const chatCloseButton = document.getElementById('chatCloseButton');
+const chatPanel = document.getElementById('chatPanel');
+const chatStatusDot = document.getElementById('chatStatusDot');
+const chatStatusLabel = document.getElementById('chatStatusLabel');
+const chatMessages = document.getElementById('chatMessages');
+const chatHint = document.getElementById('chatHint');
+const chatForm = document.getElementById('chatForm');
+const chatInput = document.getElementById('chatInput');
+const chatSendButton = document.getElementById('chatSendButton');
 let currentRepoPath = null;
 let currentRepoUrl = null;
+let currentFramework = null;
+let aiConfigured = false;
 let buildLogLines = [];
 let currentWorkflowMode = 'github';
 let currentWorkflowFilesByProvider = { github: [], jenkins: [], local: [] };
@@ -301,6 +332,27 @@ async function fetchJsonOrText(url, options) {
   return data ?? text;
 }
 
+// Shows an error message plus a small "Ask ClassMate" quick-action button, so
+// spelling mistakes in a repo URL, or a failed scan/build/run, can be handed
+// straight to the AI assistant for an explanation instead of just a raw string.
+function renderErrorWithAssistant(el, message) {
+  el.textContent = '';
+  const textSpan = document.createElement('span');
+  textSpan.textContent = `Error: ${message}`;
+  el.appendChild(textSpan);
+  if (typeof openChatWithMessage === 'function') {
+    const askButton = document.createElement('button');
+    askButton.type = 'button';
+    askButton.className = 'ask-classmate-link';
+    askButton.textContent = '🤖 Ask ClassMate';
+    askButton.addEventListener('click', () => {
+      openChatWithMessage(`I got this error: "${message}". Can you help me understand what went wrong and how to fix it?`);
+    });
+    el.appendChild(document.createElement('br'));
+    el.appendChild(askButton);
+  }
+}
+
 function setGithubTokenStatus(message, isError = false) {
   githubTokenStatus.textContent = message;
   githubTokenStatus.style.color = isError ? '#b91c1c' : '#0f5750';
@@ -359,6 +411,10 @@ window.addEventListener('load', () => {
   if (savedUrl) {
     repoUrlInput.value = savedUrl;
   }
+  const savedToken = sessionStorage.getItem('qaRepoAccessToken');
+  if (savedToken && repoAccessToken) {
+    repoAccessToken.value = savedToken;
+  }
   workflowSelect.disabled = true;
   runWorkflowButton.disabled = true;
   updateRerunButtonState();
@@ -369,6 +425,12 @@ window.addEventListener('load', () => {
 repoUrlInput.addEventListener('input', () => {
   sessionStorage.setItem('qaRepoUrl', repoUrlInput.value.trim());
 });
+
+if (repoAccessToken) {
+  repoAccessToken.addEventListener('input', () => {
+    sessionStorage.setItem('qaRepoAccessToken', repoAccessToken.value.trim());
+  });
+}
 
 ciProvider.addEventListener('change', async () => {
   const choice = ciProvider.value;
@@ -497,6 +559,7 @@ async function validateWorkflowSupport() {
 scanForm.addEventListener('submit', async (event) => {
   event.preventDefault();
   const repoUrl = repoUrlInput.value.trim();
+  const repoToken = repoAccessToken ? repoAccessToken.value.trim() : '';
   if (!repoUrl) return;
 
   scanStatus.textContent = 'Cloning repository and analyzing...';
@@ -512,7 +575,7 @@ scanForm.addEventListener('submit', async (event) => {
     const payload = await fetchJsonOrText('/api/scan', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ repoUrl })
+      body: JSON.stringify({ repoUrl, authToken: repoToken, gitlabToken: repoToken })
     });
     if (!payload || typeof payload !== 'object') {
       throw new Error('Invalid response from scan endpoint.');
@@ -520,6 +583,7 @@ scanForm.addEventListener('submit', async (event) => {
 
     currentRepoPath = payload.repoPath;
     currentRepoUrl = payload.repoUrl;
+    currentFramework = payload.framework || null;
     repoNameEl.textContent = payload.repoName;
     repoUrlInput.value = repoUrl;
     sessionStorage.setItem('qaRepoUrl', repoUrl);
@@ -542,7 +606,7 @@ scanForm.addEventListener('submit', async (event) => {
     await validateWorkflowSupport();
     loadRunHistory(currentRepoUrl);
   } catch (error) {
-    scanStatus.textContent = `Error: ${error.message}`;
+    renderErrorWithAssistant(scanStatus, error.message);
     updateRerunButtonState();
   }
 });
@@ -571,7 +635,7 @@ if (runTestsButton) {
       updateSummary(payload.summary);
       loadRunHistory(currentRepoUrl);
     } catch (error) {
-      runStatus.textContent = `Error: ${error.message}`;
+      renderErrorWithAssistant(runStatus, error.message);
       loadRunHistory(currentRepoUrl);
     }
   });
@@ -614,7 +678,7 @@ if (rerunLastSuccessButton) {
       buildStatus.textContent = 'Rerun requested. Waiting for status updates and live logs...';
       consumePipelineStream(trigger.streamId);
     } catch (error) {
-      buildStatus.textContent = `Error: ${error.message}`;
+      renderErrorWithAssistant(buildStatus, error.message);
     }
   });
 }
@@ -656,7 +720,7 @@ if (rerunLastFailedButton) {
       buildStatus.textContent = 'Rerun requested. Waiting for status updates and live logs...';
       consumePipelineStream(trigger.streamId);
     } catch (error) {
-      buildStatus.textContent = `Error: ${error.message}`;
+      renderErrorWithAssistant(buildStatus, error.message);
     }
   });
 }
@@ -801,6 +865,7 @@ runWorkflowButton.addEventListener('click', async () => {
         artifactLinks.textContent = 'No artifacts were detected after build execution.';
       }
       loadRunHistory(currentRepoUrl);
+      enableAiSummary(payload.code === 0 ? 'Passed' : 'Failed');
       eventSource.close();
     });
 
@@ -828,7 +893,7 @@ async function startRemotePipeline(payload) {
     buildStatus.textContent = 'Pipeline triggered. Waiting for status updates and live logs...';
     consumePipelineStream(trigger.streamId);
   } catch (error) {
-    buildStatus.textContent = `Error: ${error.message}`;
+    renderErrorWithAssistant(buildStatus, error.message);
   }
 }
 
@@ -867,6 +932,7 @@ function consumePipelineStream(streamId) {
 
     renderPipelineArtifactLinks(result.streamId, result.artifacts || []);
     loadRunHistory(currentRepoUrl);
+    enableAiSummary(result.status === 'success' ? 'Passed' : result.status === 'error' ? 'Error' : 'Failed');
     eventSource.close();
   });
 
@@ -923,6 +989,425 @@ function filterBuildLog() {
   buildLog.innerHTML = '';
   const lines = buildLogLines.filter((line) => !query || line.toLowerCase().includes(query));
   lines.forEach((line) => appendBuildLogLine(line));
+}
+
+// ---------------------------------------------------------------------------
+// AI Root Cause Analysis: sends the collected build/pipeline log lines to the
+// backend, which calls an LLM (OpenAI-compatible API) and returns a plain-
+// English summary, root cause, suggested fix, and flaky classification.
+// ---------------------------------------------------------------------------
+let lastRunStatus = null;
+
+async function checkAiStatus() {
+  try {
+    const status = await fetchJsonOrText('/api/ai-status');
+    aiConfigured = Boolean(status && status.configured);
+    aiSummaryHint.textContent = aiConfigured
+      ? `AI analysis powered by ${status.model}.`
+      : 'AI analysis is not configured. Set OPENAI_API_KEY on the server to enable it.';
+    if (chatStatusDot) {
+      chatStatusDot.classList.toggle('online', aiConfigured);
+      chatStatusDot.classList.toggle('offline', !aiConfigured);
+      chatStatusDot.title = aiConfigured ? `ClassMate is online, powered by ${status.model}` : 'ClassMate is not configured';
+    }
+    if (chatStatusLabel) {
+      chatStatusLabel.textContent = aiConfigured ? 'Connected' : 'Not connected';
+      chatStatusLabel.classList.toggle('online', aiConfigured);
+      chatStatusLabel.classList.toggle('offline', !aiConfigured);
+    }
+    if (chatHint) {
+      chatHint.textContent = aiConfigured
+        ? 'Ask ClassMate about pipeline triggers, repo access, or the currently scanned repo.'
+        : 'ClassMate is not configured. Set OPENAI_API_KEY on the server to enable it.';
+    }
+    if (chatInput) chatInput.disabled = !aiConfigured;
+    if (chatSendButton) chatSendButton.disabled = !aiConfigured;
+  } catch (error) {
+    aiConfigured = false;
+    aiSummaryHint.textContent = 'Could not reach the AI status endpoint.';
+    if (chatStatusDot) {
+      chatStatusDot.classList.remove('online');
+      chatStatusDot.classList.add('offline');
+    }
+    if (chatStatusLabel) {
+      chatStatusLabel.textContent = 'Not connected';
+      chatStatusLabel.classList.remove('online');
+      chatStatusLabel.classList.add('offline');
+    }
+    if (chatHint) chatHint.textContent = 'Could not reach ClassMate right now.';
+    if (chatInput) chatInput.disabled = true;
+    if (chatSendButton) chatSendButton.disabled = true;
+  }
+}
+
+function enableAiSummary(status) {
+  lastRunStatus = status;
+  aiSummaryPanel.classList.add('hidden');
+  aiSummaryButton.disabled = buildLogLines.length === 0;
+  if (agentFixButton) {
+    agentFixButton.disabled = buildLogLines.length === 0;
+  }
+  if (agentTracePanel) agentTracePanel.classList.add('hidden');
+  if (agentFixPanel) agentFixPanel.classList.add('hidden');
+}
+
+if (aiSummaryButton) {
+  aiSummaryButton.addEventListener('click', async () => {
+    if (!buildLogLines.length) {
+      aiSummaryHint.textContent = 'No build logs available yet. Run a workflow first.';
+      return;
+    }
+
+    aiSummaryButton.disabled = true;
+    aiSummaryButton.textContent = 'Analyzing...';
+    aiSummaryHint.textContent = '';
+
+    try {
+      const payload = await fetchJsonOrText('/api/ai-log-summary', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          logs: buildLogLines.join('\n'),
+          framework: currentFramework,
+          status: lastRunStatus,
+          repoName: currentRepoUrl
+        })
+      });
+
+      const result = payload.result || {};
+      aiSummaryText.textContent = result.summary || 'No summary returned.';
+      aiRootCauseText.textContent = result.rootCause || 'Not available.';
+      aiSuggestedFixText.textContent = result.suggestedFix || 'Not available.';
+      const classificationParts = [];
+      if (typeof result.flaky === 'boolean') {
+        classificationParts.push(result.flaky ? 'Likely flaky' : 'Likely a real failure');
+      }
+      if (result.confidence) {
+        classificationParts.push(`confidence: ${result.confidence}`);
+      }
+      aiClassificationText.textContent = classificationParts.join(' · ') || 'Not available.';
+      aiClassificationText.className = result.flaky ? 'ai-flaky' : 'ai-not-flaky';
+      aiSummaryPanel.classList.remove('hidden');
+    } catch (error) {
+      aiSummaryHint.textContent = `Error: ${error.message}`;
+    } finally {
+      aiSummaryButton.disabled = false;
+      aiSummaryButton.textContent = '🤖 AI Root Cause Analysis';
+    }
+  });
+}
+
+checkAiStatus();
+// Live connection status: re-check periodically so the Connected/Not connected
+// label and dot stay accurate without requiring a page reload.
+setInterval(checkAiStatus, 30000);
+
+// Auto-open ClassMate once when the dashboard first loads so users notice it.
+window.addEventListener('load', () => {
+  if (chatPanel && chatPanel.classList.contains('hidden')) {
+    chatPanel.classList.remove('hidden');
+    if (!chatMessages.childElementCount) appendChatGreeting();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Agentic Auto-Fix: kicks off a server-side tool-calling agent that explores
+// the sandbox repo (list/read/search) and streams its investigation steps
+// live, then proposes a concrete file fix that can be applied with one click.
+// ---------------------------------------------------------------------------
+let latestAgentFix = null;
+
+function appendAgentTraceStep(step) {
+  const li = document.createElement('li');
+  li.classList.add('agent-trace-item');
+
+  let icon = '🤖';
+  let text = '';
+  const timing = typeof step.durationMs === 'number' ? ` (${step.durationMs}ms)` : '';
+  if (step.type === 'start') {
+    icon = '🚀';
+    text = step.content;
+  } else if (step.type === 'tool_call') {
+    icon = step.name === 'list_directory' ? '📁' : step.name === 'read_file' ? '📄' : step.name === 'search_repo' ? '🔎' : '🛠️';
+    text = `${step.name}(${JSON.stringify(step.args || {})}) → ${step.resultSummary || ''}${timing}`;
+  } else if (step.type === 'fix_proposed') {
+    icon = '✅';
+    text = `Proposed fix for ${step.filePath}: ${step.explanation}`;
+  } else if (step.type === 'thought') {
+    icon = '💭';
+    text = `${step.content}${timing}`;
+  }
+
+  const iconSpan = document.createElement('span');
+  iconSpan.classList.add('agent-trace-icon');
+  iconSpan.textContent = icon;
+
+  const textSpan = document.createElement('span');
+  textSpan.classList.add('agent-trace-text');
+  textSpan.textContent = text;
+
+  li.appendChild(iconSpan);
+  li.appendChild(textSpan);
+  agentTraceList.appendChild(li);
+  agentTraceList.scrollTop = agentTraceList.scrollHeight;
+}
+
+if (agentFixButton) {
+  agentFixButton.addEventListener('click', async () => {
+    if (!buildLogLines.length || !currentRepoPath) {
+      agentFixHint.textContent = 'No build logs available yet. Run a workflow first.';
+      return;
+    }
+
+    agentFixButton.disabled = true;
+    agentFixButton.textContent = 'Investigating...';
+    agentFixHint.textContent = '';
+    agentTraceList.innerHTML = '';
+    agentTracePanel.classList.remove('hidden');
+    agentFixPanel.classList.add('hidden');
+    latestAgentFix = null;
+
+    const resetButton = () => {
+      agentFixButton.disabled = false;
+      agentFixButton.textContent = '🧑‍💻 Agentic Auto-Fix';
+    };
+
+    try {
+      const trigger = await fetchJsonOrText('/api/ai-agent/investigate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repoPath: currentRepoPath,
+          logs: buildLogLines.join('\n'),
+          framework: currentFramework,
+          status: lastRunStatus,
+          repoName: currentRepoUrl
+        })
+      });
+
+      if (!trigger || !trigger.streamId) {
+        throw new Error('Agent did not return a stream ID.');
+      }
+
+      const eventSource = new EventSource(`/api/ai-agent/stream?streamId=${encodeURIComponent(trigger.streamId)}`);
+
+      eventSource.addEventListener('step', (event) => {
+        appendAgentTraceStep(JSON.parse(event.data));
+      });
+
+      eventSource.addEventListener('done', (event) => {
+        const result = JSON.parse(event.data);
+        const statsText = result.stats
+          ? ` (Completed in ${(result.stats.elapsedMs / 1000).toFixed(1)}s across ${result.stats.steps} step${result.stats.steps === 1 ? '' : 's'}, ${result.stats.toolCalls} tool call${result.stats.toolCalls === 1 ? '' : 's'})`
+          : '';
+        if (result.error) {
+          agentFixHint.textContent = `Error: ${result.error}`;
+        } else if (result.fix) {
+          latestAgentFix = result.fix;
+          agentFixFile.textContent = `File: ${result.fix.filePath}`;
+          agentFixExplanation.textContent = result.fix.explanation;
+          agentFixContent.textContent = result.fix.updatedContent;
+          agentFixPanel.classList.remove('hidden');
+          agentApplyStatus.textContent = '';
+          agentFixHint.textContent = `Investigation complete.${statsText}`;
+        } else {
+          agentFixHint.textContent = `Agent finished without a confident fix. Manual review recommended.${statsText}`;
+        }
+        resetButton();
+        eventSource.close();
+      });
+
+      eventSource.onerror = () => {
+        agentFixHint.textContent = 'Agent connection lost or failed.';
+        resetButton();
+        eventSource.close();
+      };
+    } catch (error) {
+      agentFixHint.textContent = `Error: ${error.message}`;
+      resetButton();
+    }
+  });
+}
+
+if (agentApplyFixButton) {
+  agentApplyFixButton.addEventListener('click', async () => {
+    if (!latestAgentFix || !currentRepoPath) return;
+    agentApplyFixButton.disabled = true;
+    agentApplyStatus.textContent = 'Applying...';
+    try {
+      await fetchJsonOrText('/api/ai-agent/apply-fix', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repoPath: currentRepoPath,
+          filePath: latestAgentFix.filePath,
+          content: latestAgentFix.updatedContent
+        })
+      });
+      agentApplyStatus.textContent = `Applied to ${latestAgentFix.filePath} in the sandbox repo. Re-run the workflow to verify.`;
+    } catch (error) {
+      agentApplyStatus.textContent = `Error: ${error.message}`;
+    } finally {
+      agentApplyFixButton.disabled = false;
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// ClassMate: AI Chat Assistant - a floating chat widget that answers questions about how
+// the dashboard's pipelines/repo access work, and about the currently scanned
+// repo (framework, structure, recent run history) using a server-side AI
+// tool-calling loop. Conversation history is kept client-side and replayed
+// with each request so the assistant retains context across turns.
+// ---------------------------------------------------------------------------
+let chatHistory = [];
+let chatBusy = false;
+
+function appendChatMessage(role, text) {
+  const bubble = document.createElement('div');
+  bubble.classList.add('chat-message', role);
+  renderChatMessageContent(bubble, text);
+  chatMessages.appendChild(bubble);
+  chatMessages.scrollTop = chatMessages.scrollHeight;
+  return bubble;
+}
+
+// Renders message text as safe DOM nodes, turning any http(s) URLs into real
+// clickable links (e.g. report/export download links returned by ClassMate)
+// without ever using innerHTML on AI-generated or user-provided text.
+function renderChatMessageContent(bubble, text) {
+  const urlPattern = /https?:\/\/[^\s<>"')]+/g;
+  let lastIndex = 0;
+  let match;
+  while ((match = urlPattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      bubble.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+    }
+    const trimmed = match[0].replace(/[.,;:!?)]+$/, '');
+    const trailing = match[0].slice(trimmed.length);
+    const anchor = document.createElement('a');
+    anchor.href = trimmed;
+    anchor.textContent = trimmed;
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+    bubble.appendChild(anchor);
+    if (trailing) bubble.appendChild(document.createTextNode(trailing));
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < text.length) {
+    bubble.appendChild(document.createTextNode(text.slice(lastIndex)));
+  }
+}
+
+// Builds the greeting bubble via safe DOM nodes (not innerHTML) so the
+// highlighted keywords render as real bold text without risking XSS from
+// unescaped HTML — unlike appendChatMessage, which always treats message
+// text as plain text since it may contain AI-generated or user-typed content.
+function appendChatGreeting() {
+  const bubble = document.createElement('div');
+  bubble.classList.add('chat-message', 'assistant');
+  const bold = (word) => {
+    const strong = document.createElement('strong');
+    strong.textContent = word;
+    return strong;
+  };
+  bubble.append(
+    document.createTextNode("Hi, I'm ClassMate! Ask me about "),
+    bold('PIPELINE FLOW'),
+    document.createTextNode(', '),
+    bold('REPO ACCESS'),
+    document.createTextNode(' related, or the currently scanned '),
+    bold('REPO'),
+    document.createTextNode('.')
+  );
+  chatMessages.appendChild(bubble);
+  chatMessages.scrollTop = chatMessages.scrollHeight;
+  return bubble;
+}
+
+if (chatToggleButton && chatPanel) {
+  chatToggleButton.addEventListener('click', () => {
+    const opening = chatPanel.classList.contains('hidden');
+    chatPanel.classList.toggle('hidden');
+    if (opening && !chatMessages.childElementCount) {
+      appendChatGreeting();
+    }
+    if (opening) chatInput.focus();
+  });
+}
+
+if (chatCloseButton && chatPanel) {
+  chatCloseButton.addEventListener('click', () => {
+    chatPanel.classList.add('hidden');
+  });
+}
+
+// Opens the ClassMate panel (if closed) and sends it a message programmatically.
+// Used by the "Ask ClassMate" quick-action shown next to scan/build/run errors,
+// so a repo URL typo or a failed run can be handed straight to the assistant.
+function openChatWithMessage(message) {
+  if (!chatPanel) return;
+  if (chatPanel.classList.contains('hidden')) {
+    chatPanel.classList.remove('hidden');
+  }
+  if (!chatMessages.childElementCount) {
+    appendChatGreeting();
+  }
+  sendChatMessage(message);
+}
+
+async function sendChatMessage(message) {
+  if (!message || chatBusy) return;
+
+  if (!aiConfigured) {
+    appendChatMessage('error', 'ClassMate is not configured. Set OPENAI_API_KEY on the server to enable it.');
+    return;
+  }
+
+  chatBusy = true;
+  chatInput.disabled = true;
+  chatSendButton.disabled = true;
+  appendChatMessage('user', message);
+  const thinkingBubble = appendChatMessage('thinking', 'Thinking...');
+
+  try {
+    const payload = await fetchJsonOrText('/api/ai-chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message,
+        history: chatHistory,
+        repoPath: currentRepoPath,
+        repoName: currentRepoUrl,
+        framework: currentFramework,
+        lastRunStatus
+      })
+    });
+
+    thinkingBubble.remove();
+    const reply = (payload && payload.reply) || "I don't have a confident answer for that.";
+    appendChatMessage('assistant', reply);
+    chatHistory.push({ role: 'user', content: message });
+    chatHistory.push({ role: 'assistant', content: reply });
+  } catch (error) {
+    thinkingBubble.remove();
+    appendChatMessage('error', `Error: ${error.message}`);
+  } finally {
+    chatBusy = false;
+    chatInput.disabled = !aiConfigured;
+    chatSendButton.disabled = !aiConfigured;
+    chatInput.focus();
+  }
+}
+
+if (chatForm) {
+  chatForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const message = chatInput.value.trim();
+    if (!message || chatBusy) return;
+    chatInput.value = '';
+    sendChatMessage(message);
+  });
 }
 
 function updateRepoStats(structure) {

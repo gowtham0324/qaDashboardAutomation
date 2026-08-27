@@ -10,9 +10,116 @@ const os = require('os');
 const crypto = require('crypto');
 const { EventEmitter } = require('events');
 
+// ---------------------------------------------------------------------------
+// Lightweight .env loader (avoids adding a dotenv dependency). Reads KEY=VALUE
+// pairs from a .env file in the project root, without overriding variables
+// that are already set in the real environment.
+// ---------------------------------------------------------------------------
+function loadEnvFile() {
+  const envPath = path.join(__dirname, '.env');
+  if (!fs.existsSync(envPath)) return;
+  const content = fs.readFileSync(envPath, 'utf8');
+  content.split(/\r?\n/).forEach((line) => {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) return;
+    const eqIndex = trimmed.indexOf('=');
+    if (eqIndex === -1) return;
+    const key = trimmed.slice(0, eqIndex).trim();
+    let value = trimmed.slice(eqIndex + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    if (!(key in process.env)) {
+      process.env[key] = value;
+    }
+  });
+}
+loadEnvFile();
+
 const app = express();
+app.disable('x-powered-by');
 app.use(express.json({ limit: '10mb' }));
-app.use(cors());
+
+// ---------------------------------------------------------------------------
+// Security hardening. This dashboard handles CI/CD credentials (GitHub PATs,
+// Jenkins tokens, GitLab tokens) submitted from its own UI, so it has no
+// need to accept cross-origin API calls from other websites. CORS is locked
+// down to same-origin only (browsers will refuse to let other pages read the
+// responses), and a few defensive headers are set on every response.
+// ---------------------------------------------------------------------------
+app.use(cors({ origin: false }));
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
+
+// Secret redaction "firewall": scans any text before it leaves the process
+// (JSON responses and streamed log lines) and masks credential-shaped values,
+// independent of which route or pipeline runner produced it.
+const REDACTED = '***REDACTED***';
+const GENERIC_SECRET_PATTERNS = [
+  /Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+  /Basic\s+[A-Za-z0-9+/=]{8,}/gi,
+  /ghp_[A-Za-z0-9]{20,}/g,
+  /gho_[A-Za-z0-9]{20,}/g,
+  /github_pat_[A-Za-z0-9_]{20,}/g,
+  /glpat-[A-Za-z0-9_-]{10,}/g,
+  /sk-[A-Za-z0-9]{20,}/g
+];
+
+function redactSecrets(text, extraSecrets = []) {
+  if (typeof text !== 'string' || !text) return text;
+  let result = text;
+  extraSecrets.forEach((secret) => {
+    if (typeof secret === 'string' && secret.trim().length >= 4) {
+      result = result.split(secret).join(REDACTED);
+    }
+  });
+  GENERIC_SECRET_PATTERNS.forEach((pattern) => {
+    result = result.replace(pattern, REDACTED);
+  });
+  return result;
+}
+
+function redactSecretsDeep(value, extraSecrets) {
+  if (typeof value === 'string') return redactSecrets(value, extraSecrets);
+  if (Array.isArray(value)) return value.map((item) => redactSecretsDeep(item, extraSecrets));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value)) {
+      out[key] = redactSecretsDeep(value[key], extraSecrets);
+    }
+    return out;
+  }
+  return value;
+}
+
+function collectRequestSecrets(req) {
+  const secrets = [];
+  const body = (req && req.body) || {};
+  ['githubToken', 'jenkinsToken', 'gitlabToken', 'jenkinsUser', 'authToken', 'repoAccessToken'].forEach((key) => {
+    if (typeof body[key] === 'string' && body[key].trim()) {
+      secrets.push(body[key].trim());
+    }
+  });
+  if (process.env.OPENAI_API_KEY) {
+    secrets.push(process.env.OPENAI_API_KEY);
+  }
+  return secrets;
+}
+
+// Wrap res.json so every JSON response is swept for secrets before it is
+// sent, regardless of which route produced it (defense-in-depth on top of
+// the credential-handling code below).
+app.use((req, res, next) => {
+  const secrets = collectRequestSecrets(req);
+  const originalJson = res.json.bind(res);
+  res.json = (body) => originalJson(redactSecretsDeep(body, secrets));
+  next();
+});
+
 app.use(express.static(path.join(__dirname, 'public')));
 
 const REPO_ROOT = path.join(__dirname, 'repos');
@@ -23,6 +130,55 @@ if (!fs.existsSync(REPO_ROOT)) {
 function safeRepoName(repoUrl) {
   const name = repoUrl.replace(/^(https?:\/\/|git@|ssh:\/\/)/, '').replace(/[:\/]/g, '_').replace(/\.git$/, '');
   return name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+}
+
+function buildCloneUrl(repoUrl, accessToken) {
+  if (!accessToken || typeof accessToken !== 'string') {
+    return repoUrl;
+  }
+
+  const token = accessToken.trim();
+  if (!token) return repoUrl;
+
+  const trimmed = typeof repoUrl === 'string' ? repoUrl.trim() : '';
+  if (!trimmed) return trimmed;
+
+  if (/^https?:\/\//i.test(trimmed) || /^ssh:\/\//i.test(trimmed)) {
+    try {
+      const url = new URL(trimmed);
+      const host = url.hostname.toLowerCase();
+      if (url.username || url.password) {
+        return trimmed;
+      }
+      if (host.includes('gitlab')) {
+        url.username = 'oauth2';
+        url.password = token;
+        return url.toString();
+      }
+      if (host.includes('github')) {
+        url.username = token;
+        url.password = '';
+        return url.toString();
+      }
+      return trimmed;
+    } catch (error) {
+      // Fall through to the SSH pattern below.
+    }
+  }
+
+  const sshMatch = trimmed.match(/^git@([^:]+):(.+)$/);
+  if (sshMatch) {
+    const host = sshMatch[1].toLowerCase();
+    const projectPath = sshMatch[2].replace(/^\/+/, '');
+    if (host.includes('gitlab')) {
+      return `https://oauth2:${token}@${sshMatch[1]}/${projectPath}`;
+    }
+    if (host.includes('github')) {
+      return `https://${token}@${sshMatch[1]}/${projectPath}`;
+    }
+  }
+
+  return trimmed;
 }
 
 function getRepoPath(repoName) {
@@ -398,11 +554,11 @@ async function executeWorkflowLocally(repoPath, workflowFile, onLog) {
   const logs = [];
   const emitLog = typeof onLog === 'function'
     ? (line) => {
-      const value = String(line);
+      const value = redactSecrets(String(line), OPENAI_API_KEY ? [OPENAI_API_KEY] : []);
       logs.push(value);
       onLog(value);
     }
-    : (line) => logs.push(String(line));
+    : (line) => logs.push(redactSecrets(String(line), OPENAI_API_KEY ? [OPENAI_API_KEY] : []));
 
   emitLog(`Starting build with workflow ${selectedFile}`);
   if (!shell) {
@@ -454,6 +610,647 @@ function collectArtifacts(repoPath) {
     }
   }
   return [...new Set(artifacts)];
+}
+
+// ---------------------------------------------------------------------------
+// AI-powered log analysis (OpenAI-compatible Chat Completions API). Requires
+// OPENAI_API_KEY to be set; falls back to a clear error otherwise so the rest
+// of the dashboard keeps working without an API key configured.
+// ---------------------------------------------------------------------------
+const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
+const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-4o-mini';
+const OPENAI_BASE_URL = process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1';
+const MAX_LOG_CHARS = 12000;
+const AI_REQUEST_TIMEOUT_MS = Number(process.env.AI_REQUEST_TIMEOUT_MS) || 30000;
+
+function isAiConfigured() {
+  return Boolean(OPENAI_API_KEY);
+}
+
+// Shared OpenAI-compatible chat completions call with a hard timeout (so a
+// hung provider can never wedge a run forever) and a short retry-with-backoff
+// on transient failures (429 / 5xx / network errors), used by both the
+// one-shot log summarizer and the multi-step agent loop.
+async function callOpenAIChat(body, { retries = 1 } = {}) {
+  let lastError;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), AI_REQUEST_TIMEOUT_MS);
+    try {
+      const response = await fetch(`${OPENAI_BASE_URL}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${OPENAI_API_KEY}` },
+        body: JSON.stringify(body),
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+      if (!response.ok) {
+        const errorText = await response.text().catch(() => '');
+        const parsed = safeJsonParse(errorText);
+        const providerError = parsed && parsed.error;
+        const aiError = buildAiError(response.status, providerError, errorText);
+        // Quota/billing and auth issues are never resolved by retrying, so
+        // fail fast instead of burning the retry budget on a lost cause.
+        const retriable = (response.status === 429 && aiError.code !== 'AI_QUOTA_EXCEEDED') || response.status >= 500;
+        if (retriable && attempt < retries) {
+          await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+          continue;
+        }
+        throw aiError;
+      }
+      return await response.json();
+    } catch (error) {
+      clearTimeout(timer);
+      if (error.code === 'AI_QUOTA_EXCEEDED' || error.code === 'AI_INVALID_KEY') {
+        throw error;
+      }
+      lastError = error.name === 'AbortError'
+        ? new Error(`AI provider request timed out after ${AI_REQUEST_TIMEOUT_MS}ms.`)
+        : error;
+      if (attempt < retries) {
+        await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+        continue;
+      }
+      throw lastError;
+    }
+  }
+  throw lastError;
+}
+
+// Translates a raw OpenAI-compatible error response into a clear, actionable
+// message instead of surfacing the raw provider JSON to users.
+function buildAiError(status, providerError, rawText) {
+  const code = providerError && (providerError.code || providerError.type);
+  const message = (providerError && providerError.message) || (rawText || '').slice(0, 300) || `HTTP ${status}`;
+
+  if (code === 'insufficient_quota' || code === 'credit_balance_exhausted') {
+    return Object.assign(
+      new Error('The OpenAI account behind this API key has no remaining credits/quota. Add billing at https://platform.openai.com/settings/organization/billing, then try again.'),
+      { code: 'AI_QUOTA_EXCEEDED' }
+    );
+  }
+  if (status === 401 || code === 'invalid_api_key') {
+    return Object.assign(
+      new Error('The configured OPENAI_API_KEY was rejected by the AI provider. Double-check the key in your .env file.'),
+      { code: 'AI_INVALID_KEY' }
+    );
+  }
+  if (status === 429) {
+    return Object.assign(
+      new Error('The AI provider is rate-limiting requests right now. Wait a moment and try again.'),
+      { code: 'AI_RATE_LIMITED' }
+    );
+  }
+  if (code === 'model_not_found') {
+    return Object.assign(
+      new Error(`The configured model "${OPENAI_MODEL}" is not available for this API key. Set OPENAI_MODEL to a model your account can access.`),
+      { code: 'AI_MODEL_NOT_FOUND' }
+    );
+  }
+  return Object.assign(new Error(`AI provider request failed (${status}): ${message}`), { code: 'AI_PROVIDER_ERROR' });
+}
+
+// Maps a thrown AI error to a sensible HTTP status code for API responses.
+function aiErrorStatusCode(error) {
+  switch (error.code) {
+    case 'AI_NOT_CONFIGURED': return 503;
+    case 'NO_MESSAGE': return 400;
+    case 'NO_LOGS': return 400;
+    case 'AI_QUOTA_EXCEEDED': return 402;
+    case 'AI_RATE_LIMITED': return 429;
+    case 'AI_INVALID_KEY': return 401;
+    default: return 500;
+  }
+}
+
+async function summarizeLogsWithAI({ logs, framework, status, repoName }) {
+  if (!isAiConfigured()) {
+    const err = new Error('AI summary is not configured. Set OPENAI_API_KEY (and optionally OPENAI_MODEL) as environment variables and restart the server.');
+    err.code = 'AI_NOT_CONFIGURED';
+    throw err;
+  }
+
+  const trimmedLogs = String(logs || '').slice(-MAX_LOG_CHARS);
+  if (!trimmedLogs.trim()) {
+    const err = new Error('No log output was provided to summarize.');
+    err.code = 'NO_LOGS';
+    throw err;
+  }
+
+  const systemPrompt = 'You are a senior QA automation engineer. You read raw CI/test logs and explain failures in plain English for other engineers. Always respond with strict JSON matching the requested schema, no markdown fences.';
+  const userPrompt = `Repository: ${repoName || 'unknown'}
+Detected framework: ${framework || 'unknown'}
+Run status: ${status || 'unknown'}
+
+Analyze the following test/build log output and respond with JSON of this exact shape:
+{
+  "summary": "one paragraph plain-English summary of what happened",
+  "rootCause": "the most likely root cause of any failure, or 'No failure detected' if the run passed",
+  "suggestedFix": "a concrete, actionable next step for the engineer",
+  "flaky": true or false (true only if the log suggests a timing/environment/flaky issue rather than a real regression),
+  "confidence": "low" | "medium" | "high"
+}
+
+Log output:
+"""
+${trimmedLogs}
+"""`;
+
+  const payload = await callOpenAIChat({
+    model: OPENAI_MODEL,
+    temperature: 0.2,
+    response_format: { type: 'json_object' },
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt }
+    ]
+  });
+
+  const content = payload && payload.choices && payload.choices[0] && payload.choices[0].message && payload.choices[0].message.content;
+  if (!content) {
+    throw new Error('AI provider returned an empty response.');
+  }
+
+  try {
+    return JSON.parse(content);
+  } catch (err) {
+    return { summary: content, rootCause: null, suggestedFix: null, flaky: null, confidence: null };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Agentic AI: a tool-calling loop that lets the model *investigate* a repo
+// (list directories, read files, search text) before proposing a concrete
+// code fix, instead of guessing from logs alone. All tools here are
+// read-only and sandboxed to the scanned repo's clone under REPO_ROOT.
+// Applying a proposed fix is a separate, explicit action the user triggers
+// (see /api/ai-agent/apply-fix), and it only ever writes into that same
+// disposable sandbox clone.
+// ---------------------------------------------------------------------------
+const AGENT_MAX_STEPS = Number(process.env.AGENT_MAX_STEPS) || 8;
+const AGENT_MAX_FILE_CHARS = 6000;
+const agentRuns = new Map();
+
+function createAgentRun() {
+  const run = {
+    id: crypto.randomUUID(),
+    emitter: new EventEmitter(),
+    steps: [],
+    done: false,
+    fix: null,
+    error: null,
+    createdAt: Date.now()
+  };
+  agentRuns.set(run.id, run);
+  return run;
+}
+
+function emitAgentStep(run, step) {
+  run.steps.push(step);
+  run.emitter.emit('step', step);
+}
+
+function finishAgentRun(run, { fix, error, stats } = {}) {
+  run.done = true;
+  run.fix = fix || null;
+  run.error = error || null;
+  run.stats = stats || null;
+  run.emitter.emit('done', { fix: run.fix, error: run.error, stats: run.stats });
+}
+
+// Purge finished agent runs after 30 minutes.
+setInterval(() => {
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  for (const [id, run] of agentRuns.entries()) {
+    if (run.done && run.createdAt < cutoff) {
+      agentRuns.delete(id);
+    }
+  }
+}, 10 * 60 * 1000).unref();
+
+function resolveSafeRepoFile(repoPath, relativePath) {
+  const absoluteRepoPath = getRepoPath(repoPath);
+  const target = path.resolve(absoluteRepoPath, relativePath || '.');
+  const normalizedRoot = path.resolve(absoluteRepoPath) + path.sep;
+  if (target !== path.resolve(absoluteRepoPath) && !target.startsWith(normalizedRoot)) {
+    throw new Error('Path escapes the repository sandbox.');
+  }
+  return target;
+}
+
+async function agentListDirectory(repoPath, relativePath) {
+  try {
+    const target = resolveSafeRepoFile(repoPath, relativePath || '.');
+    const stat = await fs.promises.stat(target).catch(() => null);
+    if (!stat || !stat.isDirectory()) {
+      return { error: `Not a directory: ${relativePath || '.'}` };
+    }
+    const rawEntries = await fs.promises.readdir(target, { withFileTypes: true });
+    const entries = rawEntries
+      .filter((entry) => !entry.name.startsWith('.') && !['node_modules', 'dist', 'build', 'target'].includes(entry.name))
+      .map((entry) => ({ name: entry.name, type: entry.isDirectory() ? 'directory' : 'file' }));
+    return { path: relativePath || '.', entries };
+  } catch (error) {
+    return { error: error.message };
+  }
+}
+
+async function agentReadFile(repoPath, relativePath, cache) {
+  try {
+    const target = resolveSafeRepoFile(repoPath, relativePath);
+    if (cache && cache.has(target)) {
+      return { ...cache.get(target), cached: true };
+    }
+    const stat = await fs.promises.stat(target).catch(() => null);
+    if (!stat || !stat.isFile()) {
+      return { error: `File not found: ${relativePath}` };
+    }
+    const content = await fs.promises.readFile(target, 'utf8');
+    const result = {
+      path: relativePath,
+      truncated: content.length > AGENT_MAX_FILE_CHARS,
+      content: content.slice(0, AGENT_MAX_FILE_CHARS)
+    };
+    if (cache) cache.set(target, result);
+    return result;
+  } catch (error) {
+    return { error: error.message };
+  }
+}
+
+function agentSearchRepo(repoPath, query) {
+  const absoluteRepoPath = getRepoPath(repoPath);
+  const matches = [];
+  const ignoreDirs = new Set(['.git', 'node_modules', 'dist', 'build', 'target', 'allure-results']);
+
+  function walk(dir) {
+    if (matches.length >= 25) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      return;
+    }
+    for (const entry of entries) {
+      if (matches.length >= 25) return;
+      if (entry.name.startsWith('.') || ignoreDirs.has(entry.name)) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else {
+        try {
+          const content = fs.readFileSync(fullPath, 'utf8');
+          const lines = content.split(/\r?\n/);
+          lines.forEach((line, index) => {
+            if (matches.length >= 25) return;
+            if (line.toLowerCase().includes(String(query).toLowerCase())) {
+              matches.push({ file: path.relative(absoluteRepoPath, fullPath), line: index + 1, text: line.trim().slice(0, 200) });
+            }
+          });
+        } catch (err) {
+          // binary or unreadable file, skip
+        }
+      }
+    }
+  }
+
+  walk(absoluteRepoPath);
+  return { query, matches };
+}
+
+const AGENT_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'list_directory',
+      description: 'List files and folders at a path relative to the repository root. Use this to explore the repo structure.',
+      parameters: {
+        type: 'object',
+        properties: { relativePath: { type: 'string', description: 'Path relative to repo root, e.g. "tests/pages". Use "." for root.' } },
+        required: []
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: 'Read the text content of a file relative to the repository root.',
+      parameters: {
+        type: 'object',
+        properties: { relativePath: { type: 'string', description: 'Path to the file relative to repo root.' } },
+        required: ['relativePath']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_repo',
+      description: 'Search the repository for a text string (e.g. a locator, selector, method, or error message) across all files.',
+      parameters: {
+        type: 'object',
+        properties: { query: { type: 'string', description: 'Text to search for.' } },
+        required: ['query']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'propose_fix',
+      description: 'Finalize the investigation by proposing a concrete code fix for exactly one file.',
+      parameters: {
+        type: 'object',
+        properties: {
+          filePath: { type: 'string', description: 'Path relative to repo root of the file to fix.' },
+          explanation: { type: 'string', description: 'Plain-English explanation of the root cause and the fix.' },
+          updatedContent: { type: 'string', description: 'The full corrected file content to replace the current file with.' }
+        },
+        required: ['filePath', 'explanation', 'updatedContent']
+      }
+    }
+  }
+];
+
+async function executeAgentTool(repoPath, name, args, cache) {
+  switch (name) {
+    case 'list_directory':
+      return agentListDirectory(repoPath, args.relativePath);
+    case 'read_file':
+      return agentReadFile(repoPath, args.relativePath, cache);
+    case 'search_repo':
+      return agentSearchRepo(repoPath, args.query);
+    default:
+      return { error: `Unknown tool: ${name}` };
+  }
+}
+
+function safeJsonParse(text) {
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    return null;
+  }
+}
+
+function summarizeToolResult(name, result) {
+  if (name === 'list_directory') {
+    return result.entries ? `${result.entries.length} entries in ${result.path}` : result.error;
+  }
+  if (name === 'read_file') {
+    if (result.error) return result.error;
+    return `Read ${result.content.length} chars from ${result.path}${result.cached ? ' (cached, no re-fetch needed)' : ''}`;
+  }
+  if (name === 'search_repo') {
+    return result.matches ? `${result.matches.length} matches for "${result.query}"` : result.error;
+  }
+  return 'ok';
+}
+
+async function runAgenticInvestigation(run, { repoPath, logs, framework, status, repoName }) {
+  if (!isAiConfigured()) {
+    throw Object.assign(new Error('AI agent is not configured. Set OPENAI_API_KEY and restart the server.'), { code: 'AI_NOT_CONFIGURED' });
+  }
+  if (!repoPath || !fs.existsSync(getRepoPath(repoPath))) {
+    throw new Error('Repository not found. Run scan first.');
+  }
+
+  const investigationStart = Date.now();
+  const fileCache = new Map();
+  const trimmedLogs = String(logs || '').slice(-MAX_LOG_CHARS);
+
+  // Pre-fetch the repo root listing ourselves so the model starts with useful
+  // context immediately, instead of spending its first step (and an extra
+  // round trip to the AI provider) just asking to list the root directory.
+  const seedStart = Date.now();
+  const rootListing = await agentListDirectory(repoPath, '.');
+  emitAgentStep(run, {
+    type: 'tool_call',
+    name: 'list_directory',
+    args: { relativePath: '.' },
+    resultSummary: `${summarizeToolResult('list_directory', rootListing)} (pre-loaded)`,
+    durationMs: Date.now() - seedStart
+  });
+
+  const messages = [
+    {
+      role: 'system',
+      content: 'You are an autonomous QA automation agent. You investigate failing test/build logs by exploring the repository using the provided tools (list_directory, read_file, search_repo) before proposing a fix. You may call multiple tools at once in a single turn when it is more efficient (e.g. reading several candidate files together) instead of one at a time. Always investigate the actual source of the failure (e.g. the failing test file, page object, or locator file) before calling propose_fix. Call propose_fix exactly once, when you are confident in the root cause and fix. If you cannot find a confident fix within your available steps, explain why in plain text instead of calling propose_fix.'
+    },
+    {
+      role: 'user',
+      content: `Repository: ${repoName || repoPath}\nDetected framework: ${framework || 'unknown'}\nRun status: ${status || 'unknown'}\n\nRepository root listing (already fetched for you, no need to call list_directory for "."):\n${JSON.stringify(rootListing.entries || rootListing)}\n\nInvestigate this failure and propose a fix:\n"""\n${trimmedLogs}\n"""`
+    }
+  ];
+
+  emitAgentStep(run, { type: 'start', content: 'Agent started investigating the failure...' });
+
+  let finalFix = null;
+  let stepsUsed = 0;
+  let toolCallCount = 1; // the pre-loaded root listing counts as one
+
+  for (let step = 0; step < AGENT_MAX_STEPS; step += 1) {
+    stepsUsed = step + 1;
+    const llmStart = Date.now();
+    const payload = await callOpenAIChat({
+      model: OPENAI_MODEL,
+      temperature: 0.2,
+      tools: AGENT_TOOLS,
+      tool_choice: 'auto',
+      parallel_tool_calls: true,
+      messages
+    }, { retries: 1 });
+    const llmDurationMs = Date.now() - llmStart;
+
+    const message = payload && payload.choices && payload.choices[0] && payload.choices[0].message;
+    if (!message) {
+      throw new Error('AI provider returned an empty response.');
+    }
+    messages.push(message);
+
+    const toolCalls = message.tool_calls || [];
+    if (!toolCalls.length) {
+      emitAgentStep(run, { type: 'thought', content: message.content || 'No further action.', durationMs: llmDurationMs });
+      break;
+    }
+
+    const fixCall = toolCalls.find((tc) => tc.function.name === 'propose_fix');
+    const explorationCalls = toolCalls.filter((tc) => tc.function.name !== 'propose_fix');
+
+    // Run every non-fix tool call the model asked for in this turn concurrently
+    // (e.g. reading several files at once) instead of one at a time, so a
+    // multi-file investigation step finishes in the time of the slowest single
+    // call rather than the sum of all of them.
+    if (explorationCalls.length) {
+      const executed = await Promise.all(explorationCalls.map(async (toolCall) => {
+        const args = safeJsonParse(toolCall.function.arguments) || {};
+        const toolStart = Date.now();
+        const result = await executeAgentTool(repoPath, toolCall.function.name, args, fileCache);
+        return { toolCall, args, result, durationMs: Date.now() - toolStart };
+      }));
+      toolCallCount += executed.length;
+      for (const { toolCall, args, result, durationMs } of executed) {
+        emitAgentStep(run, { type: 'tool_call', name: toolCall.function.name, args, resultSummary: summarizeToolResult(toolCall.function.name, result), durationMs });
+        messages.push({ role: 'tool', tool_call_id: toolCall.id, content: JSON.stringify(result).slice(0, 8000) });
+      }
+    }
+
+    let stop = false;
+    if (fixCall) {
+      const args = safeJsonParse(fixCall.function.arguments) || {};
+      finalFix = args;
+      emitAgentStep(run, { type: 'fix_proposed', filePath: args.filePath, explanation: args.explanation });
+      messages.push({ role: 'tool', tool_call_id: fixCall.id, content: 'Fix recorded.' });
+      stop = true;
+    }
+
+    if (stop) break;
+  }
+
+  if (!finalFix) {
+    emitAgentStep(run, { type: 'thought', content: 'Investigation finished without a confident fix. Manual review recommended.' });
+  }
+
+  finishAgentRun(run, {
+    fix: finalFix,
+    stats: { steps: stepsUsed, toolCalls: toolCallCount, elapsedMs: Date.now() - investigationStart }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// ClassMate: AI Chat Assistant - a lightweight Q&A tool-calling loop for questions about
+// how the dashboard's pipelines/repo access work, and about the currently
+// scanned repository. Reuses the same read-only, sandboxed repo tools as the
+// Agentic Auto-Fix feature, plus a run-history lookup tool.
+// ---------------------------------------------------------------------------
+const CHAT_MAX_STEPS = 4;
+const CHAT_MAX_HISTORY_MESSAGES = 12;
+
+const CHAT_KNOWLEDGE = `You are ClassMate, the built-in AI assistant for the "QA Automation Dashboard". Answer questions about how the dashboard works and about the currently scanned repository, using the following facts plus the tools available to you:
+
+- The dashboard scans a Git repo cloned locally under a sandboxed "repos/" folder, detects the test framework (Playwright, Cypress, Selenium/TestNG/JUnit, etc.) from its files, and can run its tests locally or trigger them remotely.
+- Remote pipeline triggers supported: GitHub Actions (workflow_dispatch, requires a GitHub PAT with repo + workflow scope), Jenkins (requires a Jenkins username + API token; the server fetches a CSRF crumb then triggers the job), and GitLab CI (requires a GitLab personal/pipeline trigger token).
+- Credentials are entered per-run in the UI, held in server memory only for that run, never written to disk, and auto-purged within 15 minutes. All logs and JSON responses are swept by a secret-redaction filter before being shown.
+- Repo access/scanning never leaves the local sandbox folder ("repos/"); path traversal outside a repo's own folder is blocked.
+- AI Root Cause Analysis summarizes failing logs into a plain-English summary/root cause/fix/flaky verdict.
+- Agentic Auto-Fix runs an autonomous tool-calling agent that explores the repo (list/read/search files) and proposes a concrete one-file code fix, which the user must explicitly apply.
+- The server binds to localhost only by default, and CORS is locked to same-origin.
+- Test/QA reports can be downloaded: detected report files (e.g. Allure/JUnit/Mochawesome output found in the repo) plus generated export summaries in CSV, Excel, HTML and PDF formats.
+
+When asked about the current repo (its framework, structure, test files, recent run history, or why a run failed), use the list_directory / read_file / search_repo / get_run_history tools to check real data before answering, instead of guessing. When asked for a report, results, or a download (in any format), call get_report_links and reply with the exact URL(s) it returns so the user can click them - never invent or guess a report URL yourself. Keep answers concise and practical, in plain text (no markdown headers), and say clearly if you don't have enough information instead of making things up.`;
+
+const CHAT_TOOLS = [
+  ...AGENT_TOOLS.filter((tool) => tool.function.name !== 'propose_fix'),
+  {
+    type: 'function',
+    function: {
+      name: 'get_run_history',
+      description: 'Get recent pipeline run history (status, test counts, date) for the current repository.',
+      parameters: { type: 'object', properties: {}, required: [] }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_report_links',
+      description: 'Get real, clickable download links for the current repository: any detected test report files (Allure/JUnit/Mochawesome/etc.) plus generated export summaries (CSV, Excel, HTML, PDF).',
+      parameters: { type: 'object', properties: {}, required: [] }
+    }
+  }
+];
+
+function getReportLinksForRepo(repoPath, baseUrl) {
+  const absoluteRepoPath = getRepoPath(repoPath);
+  if (!fs.existsSync(absoluteRepoPath)) {
+    return { error: 'Repository not found. Ask the user to scan it first.' };
+  }
+  const detectedFiles = detectReports(absoluteRepoPath);
+  const reportFileLinks = detectedFiles.map((file) => ({
+    file,
+    url: `${baseUrl}/api/report?repoPath=${encodeURIComponent(repoPath)}&file=${encodeURIComponent(file)}`
+  }));
+  const exportLinks = ['csv', 'excel', 'html', 'pdf'].map((format) => ({
+    format,
+    url: `${baseUrl}/api/export-report?repoPath=${encodeURIComponent(repoPath)}&format=${format}`
+  }));
+  return { reportFileLinks, exportLinks };
+}
+
+async function executeChatTool(repoPath, repoName, name, args, baseUrl) {
+  if (name === 'get_run_history') {
+    return { history: getRunHistory(repoName) };
+  }
+  if (name === 'get_report_links') {
+    return getReportLinksForRepo(repoPath, baseUrl);
+  }
+  return executeAgentTool(repoPath, name, args, null);
+}
+
+async function runChatQuery({ message, history, repoPath, repoName, framework, lastRunStatus, baseUrl }) {
+  if (!isAiConfigured()) {
+    const err = new Error('ClassMate is not configured. Set OPENAI_API_KEY and restart the server.');
+    err.code = 'AI_NOT_CONFIGURED';
+    throw err;
+  }
+  if (!message || typeof message !== 'string' || !message.trim()) {
+    const err = new Error('message is required.');
+    err.code = 'NO_MESSAGE';
+    throw err;
+  }
+
+  const hasRepo = Boolean(repoPath && fs.existsSync(getRepoPath(repoPath)));
+  const contextLines = [
+    repoName ? `Current repository: ${repoName}` : 'No repository is currently scanned.',
+    framework ? `Detected framework: ${framework}` : null,
+    lastRunStatus ? `Last run status: ${lastRunStatus}` : null,
+    hasRepo ? null : 'The repo tools are unavailable right now because no repository is scanned in this session.'
+  ].filter(Boolean).join('\n');
+
+  const priorMessages = Array.isArray(history)
+    ? history
+      .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+      .slice(-CHAT_MAX_HISTORY_MESSAGES)
+    : [];
+
+  const messages = [
+    { role: 'system', content: CHAT_KNOWLEDGE },
+    { role: 'system', content: contextLines },
+    ...priorMessages,
+    { role: 'user', content: message.trim() }
+  ];
+
+  for (let step = 0; step < CHAT_MAX_STEPS; step += 1) {
+    const payload = await callOpenAIChat({
+      model: OPENAI_MODEL,
+      temperature: 0.3,
+      tools: hasRepo ? CHAT_TOOLS : undefined,
+      tool_choice: 'auto',
+      messages
+    }, { retries: 1 });
+
+    const responseMessage = payload && payload.choices && payload.choices[0] && payload.choices[0].message;
+    if (!responseMessage) {
+      throw new Error('AI provider returned an empty response.');
+    }
+    messages.push(responseMessage);
+
+    const toolCalls = responseMessage.tool_calls || [];
+    if (!toolCalls.length) {
+      return { reply: responseMessage.content || "I don't have a confident answer for that." };
+    }
+
+    const executed = await Promise.all(toolCalls.map(async (toolCall) => {
+      const args = safeJsonParse(toolCall.function.arguments) || {};
+      const result = await executeChatTool(repoPath, repoName, toolCall.function.name, args, baseUrl);
+      return { toolCall, result };
+    }));
+    for (const { toolCall, result } of executed) {
+      messages.push({ role: 'tool', tool_call_id: toolCall.id, content: JSON.stringify(result).slice(0, 8000) });
+    }
+  }
+
+  return { reply: 'I looked into it but could not reach a confident answer within my available steps. Try rephrasing or asking something more specific.' };
 }
 
 function summarizeRepo(framework, structure, reportLinks) {
@@ -671,11 +1468,13 @@ app.get('/api/export-report', (req, res) => {
 });
 
 app.post('/api/scan', async (req, res) => {
-  const { repoUrl } = req.body;
+  const { repoUrl, authToken, gitlabToken } = req.body || {};
   if (!repoUrl || typeof repoUrl !== 'string') {
     return res.status(400).json({ error: 'Repository URL is required.' });
   }
 
+  const accessToken = typeof gitlabToken === 'string' ? gitlabToken.trim() : typeof authToken === 'string' ? authToken.trim() : '';
+  const cloneUrl = buildCloneUrl(repoUrl, accessToken);
   const repoName = safeRepoName(repoUrl);
   const repoPath = getRepoPath(repoName);
   const displayName = repoUrl.replace(/\/?$/, '').split('/').pop().replace(/\.git$/i, '');
@@ -687,10 +1486,14 @@ app.post('/api/scan', async (req, res) => {
     await fs.promises.mkdir(repoPath, { recursive: true });
 
     await new Promise((resolve, reject) => {
-      const args = ['clone', '--depth', '1', repoUrl, repoPath];
+      const args = ['clone', '--depth', '1', cloneUrl, repoPath];
       execFile('git', args, { timeout: 120000 }, (err, stdout, stderr) => {
         if (err) {
-          return reject(new Error(stderr || stdout || err.message));
+          const message = (stderr || stdout || err.message || '').trim();
+          const formatted = message.includes('Authentication failed') || message.includes('401')
+            ? 'Git authentication failed. For private GitLab repos, add a valid repo access token in the optional token field or include it in the repo URL.'
+            : message || err.message;
+          return reject(new Error(formatted));
         }
         resolve();
       });
@@ -1145,7 +1948,11 @@ function loadRunHistoryStore() {
 function saveRunHistoryStore() {
   try {
     fs.mkdirSync(path.dirname(RUN_HISTORY_FILE), { recursive: true });
-    fs.writeFileSync(RUN_HISTORY_FILE, JSON.stringify(runHistoryStore, null, 2));
+    // Defense-in-depth: run history entries never include credential fields
+    // by construction, but sweep for secret-shaped strings before persisting
+    // to disk in case a future change accidentally introduces one.
+    const safeJson = redactSecrets(JSON.stringify(runHistoryStore, null, 2));
+    fs.writeFileSync(RUN_HISTORY_FILE, safeJson);
   } catch (error) {
     console.error('Failed to persist run history:', error.message);
   }
@@ -1224,8 +2031,10 @@ function createPipelineRun(provider) {
 }
 
 function appendRunLog(run, line) {
-  run.logs.push(line);
-  run.emitter.emit('log', line);
+  const knownSecrets = Object.values(run.credentials || {}).filter((value) => typeof value === 'string' && value.trim());
+  const safeLine = redactSecrets(String(line), knownSecrets);
+  run.logs.push(safeLine);
+  run.emitter.emit('log', safeLine);
 }
 
 function finishRun(run, status) {
@@ -1245,15 +2054,16 @@ function finishRun(run, status) {
   });
 }
 
-// Purge finished runs after 30 minutes so tokens don't linger in memory.
+// Purge finished runs after 15 minutes so credentials don't linger in memory
+// longer than necessary (they are never written to disk or logged).
 setInterval(() => {
-  const cutoff = Date.now() - 30 * 60 * 1000;
+  const cutoff = Date.now() - 15 * 60 * 1000;
   for (const [id, run] of pipelineRuns.entries()) {
     if (run.done && run.createdAt < cutoff) {
       pipelineRuns.delete(id);
     }
   }
-}, 10 * 60 * 1000).unref();
+}, 5 * 60 * 1000).unref();
 
 async function locateGitHubRunAfterDispatch(owner, repo, workflowFile, token, branch, sinceIso, maxAttempts = 10) {
   const workflowId = path.basename(workflowFile);
@@ -1348,6 +2158,7 @@ async function runGitHubRunLifecycle(run, { owner, repo, runId, token }) {
 }
 
 async function runGitHubPipeline(run, { repoUrl, repoPath, workflowFile, token, branch }) {
+  run.credentials.githubToken = token;
   const { owner, repo } = parseGitHubRepo(repoUrl);
   try {
     const dispatchInfo = getWorkflowDispatchInfo(repoPath, workflowFile);
@@ -1487,6 +2298,8 @@ async function waitForJenkinsBuildNumber(queueLocation, user, token, maxAttempts
 }
 
 async function runJenkinsPipeline(run, { jenkinsUrl, jenkinsJobName, jenkinsUser, jenkinsToken }) {
+  run.credentials.jenkinsUser = jenkinsUser;
+  run.credentials.jenkinsToken = jenkinsToken;
   const trimmedUrl = jenkinsUrl.replace(/\/+$/, '');
   const encodedJob = jenkinsJobName.split('/').map((part) => encodeURIComponent(part)).join('/job/');
   try {
@@ -1585,6 +2398,7 @@ async function gitlabRawRequest(gitlabUrl, apiPath, token) {
 }
 
 async function runGitLabPipeline(run, { gitlabUrl, gitlabProjectId, gitlabToken, gitlabRef }) {
+  run.credentials.gitlabToken = gitlabToken;
   const encodedProject = encodeURIComponent(gitlabProjectId);
   try {
     appendRunLog(run, `::stage:: Triggering GitLab pipeline for project ${gitlabProjectId} on ref ${gitlabRef}`);
@@ -1959,13 +2773,121 @@ app.get('/api/pipeline-artifact', async (req, res) => {
   }
 });
 
+app.get('/api/ai-status', (req, res) => {
+  res.json({ configured: isAiConfigured(), model: OPENAI_MODEL });
+});
+
+app.post('/api/ai-log-summary', async (req, res) => {
+  const { logs, framework, status, repoName } = req.body || {};
+  if (!logs || typeof logs !== 'string') {
+    return res.status(400).json({ error: 'logs (string) is required.' });
+  }
+
+  try {
+    const result = await summarizeLogsWithAI({ logs, framework, status, repoName });
+    res.json({ result, model: OPENAI_MODEL });
+  } catch (error) {
+    res.status(aiErrorStatusCode(error)).json({ error: error.message });
+  }
+});
+
+app.post('/api/ai-agent/investigate', (req, res) => {
+  const { repoPath, logs, framework, status, repoName } = req.body || {};
+  if (!repoPath || typeof repoPath !== 'string') {
+    return res.status(400).json({ error: 'repoPath is required.' });
+  }
+  if (!logs || typeof logs !== 'string') {
+    return res.status(400).json({ error: 'logs (string) is required.' });
+  }
+  if (!isAiConfigured()) {
+    return res.status(503).json({ error: 'AI agent is not configured. Set OPENAI_API_KEY and restart the server.' });
+  }
+
+  const run = createAgentRun();
+  res.json({ streamId: run.id });
+
+  runAgenticInvestigation(run, { repoPath, logs, framework, status, repoName }).catch((error) => {
+    finishAgentRun(run, { error: error.message });
+  });
+});
+
+app.get('/api/ai-agent/stream', (req, res) => {
+  const { streamId } = req.query;
+  const run = agentRuns.get(streamId);
+  if (!run) {
+    return res.status(404).json({ error: 'Agent run not found.' });
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  if (res.flushHeaders) res.flushHeaders();
+
+  const sendEvent = (event, data) => {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  run.steps.forEach((step) => sendEvent('step', step));
+  if (run.done) {
+    sendEvent('done', { fix: run.fix, error: run.error, stats: run.stats });
+    return res.end();
+  }
+
+  const onStep = (step) => sendEvent('step', step);
+  const onDone = (payload) => {
+    sendEvent('done', payload);
+    cleanup();
+    res.end();
+  };
+  function cleanup() {
+    run.emitter.off('step', onStep);
+    run.emitter.off('done', onDone);
+  }
+  run.emitter.on('step', onStep);
+  run.emitter.on('done', onDone);
+
+  req.on('close', cleanup);
+});
+
+app.post('/api/ai-agent/apply-fix', (req, res) => {
+  const { repoPath, filePath, content } = req.body || {};
+  if (!repoPath || typeof repoPath !== 'string' || !filePath || typeof filePath !== 'string' || typeof content !== 'string') {
+    return res.status(400).json({ error: 'repoPath, filePath and content are required.' });
+  }
+  try {
+    const target = resolveSafeRepoFile(repoPath, filePath);
+    if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+      return res.status(404).json({ error: `File not found: ${filePath}` });
+    }
+    fs.writeFileSync(target, content, 'utf8');
+    res.json({ success: true, filePath });
+  } catch (error) {
+    res.status(500).json({ error: error.message || 'Failed to apply fix.' });
+  }
+});
+
+app.post('/api/ai-chat', async (req, res) => {
+  const { message, history, repoPath, repoName, framework, lastRunStatus } = req.body || {};
+  const baseUrl = `${req.protocol}://${req.get('host')}`;
+  try {
+    const result = await runChatQuery({ message, history, repoPath, repoName, framework, lastRunStatus, baseUrl });
+    res.json(result);
+  } catch (error) {
+    res.status(aiErrorStatusCode(error)).json({ error: error.message });
+  }
+});
+
 app.get('/health', (req, res) => {
   res.json({ status: 'ok' });
 });
 
 const PORT = process.env.PORT || 4000;
-app.listen(PORT, () => {
-  console.log(`QA automation dashboard listening on http://localhost:${PORT}`);
+// Bind to localhost only by default. This dashboard triggers CI builds and
+// briefly holds CI credentials in memory, so it should not be reachable from
+// other devices on the network unless explicitly opted into via HOST=0.0.0.0.
+const HOST = process.env.HOST || '127.0.0.1';
+app.listen(PORT, HOST, () => {
+  console.log(`QA automation dashboard listening on http://${HOST}:${PORT}`);
 });
 
 
